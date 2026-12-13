@@ -143,20 +143,31 @@ fn is_hashed_counter_under(prefix: &str, key: &str) -> bool {
         && after_first.contains(':')
 }
 
+/// Returns `true` when `prefix` is a strict parent namespace of `namespace` (e.g. `"barnacle"`
+/// for `"barnacle:ip"`), so scanning `prefix:*` would sweep into `namespace:*` while `prefix`
+/// itself is not inside `namespace`.
+#[cfg(any(feature = "redis", feature = "fred"))]
+fn is_proper_ancestor(prefix: &str, namespace: &str) -> bool {
+    namespace
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// Returns `true` when `key` is a Barnacle rate-limit counter rather than an API key cache entry.
 ///
-/// Checks both the fixed Barnacle counter namespaces (so a broad custom prefix like `"barnacle"`
-/// still preserves real counters) and `prefix` itself (for custom/test prefixes).
+/// Checks both the fixed hashed counter namespaces (so a broad custom prefix like `"barnacle"`
+/// still preserves real counters) and `prefix` itself, without misclassifying cache entries
+/// stored under descendant prefixes like `"barnacle:custom:cache"` or `"barnacle:ip:cache"`.
 #[cfg(any(feature = "redis", feature = "fred"))]
 pub(crate) fn is_counter_key(prefix: &str, key: &str) -> bool {
     is_hashed_counter_under(BARNACLE_API_KEY_PREFIX, key)
         || is_hashed_counter_under(BARNACLE_EMAIL_KEY_PREFIX, key)
         || is_hashed_counter_under(prefix, key)
-        || (prefix != BARNACLE_IP_PREFIX
+        || (is_proper_ancestor(prefix, BARNACLE_IP_PREFIX)
             && key
                 .strip_prefix(BARNACLE_IP_PREFIX)
                 .is_some_and(|rest| rest.starts_with(':')))
-        || (prefix != BARNACLE_CUSTOM_PREFIX
+        || (is_proper_ancestor(prefix, BARNACLE_CUSTOM_PREFIX)
             && key
                 .strip_prefix(BARNACLE_CUSTOM_PREFIX)
                 .is_some_and(|rest| rest.starts_with(':')))
@@ -852,6 +863,23 @@ mod tests {
         assert!(is_deletable_cache_key(
             "barnacle:api_keys",
             &format!("barnacle:api_keys:config:{h}")
+        ));
+        // Descendant prefixes under barnacle:custom or barnacle:ip must remain deletable
+        assert!(is_deletable_cache_key(
+            "barnacle:custom:cache",
+            &format!("barnacle:custom:cache:{h}")
+        ));
+        assert!(is_deletable_cache_key(
+            "barnacle:custom:cache",
+            &format!("barnacle:custom:cache:config:{h}")
+        ));
+        assert!(is_deletable_cache_key(
+            "barnacle:ip:cache",
+            &format!("barnacle:ip:cache:{h}")
+        ));
+        assert!(is_deletable_cache_key(
+            "barnacle:ip:cache",
+            &format!("barnacle:ip:cache:config:{h}")
         ));
         // Literal prefix boundary prevents deleting sibling namespaces matched by unescaped globs
         assert!(!is_deletable_cache_key(
