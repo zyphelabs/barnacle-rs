@@ -87,16 +87,10 @@ for i = 1, n do
   local c = counts[i]
   local t = ttls[i]
   if allowed == 1 then
-    if t == -2 then
-      redis.call('SET', KEYS[i], 1, 'EX', windows[i])
-      c = 1
+    c = redis.call('INCR', KEYS[i])
+    if t < 0 then
+      redis.call('EXPIRE', KEYS[i], windows[i])
       t = windows[i]
-    else
-      c = redis.call('INCR', KEYS[i])
-      if t < 0 then
-        redis.call('EXPIRE', KEYS[i], windows[i])
-        t = windows[i]
-      end
     end
   elseif t < 0 then
     t = windows[i]

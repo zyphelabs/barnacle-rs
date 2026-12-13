@@ -27,6 +27,10 @@ use crate::redis_store::{
 #[cfg(any(feature = "redis", feature = "fred"))]
 use crate::types::{redact_api_key, sha256_hex_bytes};
 use crate::types::{ApiKeyValidationResult, BarnacleConfig, StaticApiKeyConfig};
+#[cfg(any(feature = "redis", feature = "fred"))]
+use crate::{
+    BARNACLE_API_KEY_PREFIX, BARNACLE_CUSTOM_PREFIX, BARNACLE_EMAIL_KEY_PREFIX, BARNACLE_IP_PREFIX,
+};
 
 /// Trait for API key validation and configuration retrieval
 #[async_trait]
@@ -110,14 +114,22 @@ fn format_key(prefix: &str, middle: Option<&str>, suffix: &str) -> String {
     out
 }
 
-/// Returns `true` when `key` is a rate-limit counter (`<prefix>:<64-hex>:<method>:<path>`)
-/// rather than an API key cache entry (`<prefix>:<id>` or `<prefix>:config:<id>`).
-///
-/// Both [`crate::RedisBarnacleStore`] and [`RedisApiKeyStore`] default to the
-/// `barnacle:api_keys` prefix; skipping counter keys during `invalidate_all_keys()`
-/// ensures cache invalidation never wipes active rate-limit counters sharing the same DB.
+/// Escapes Redis `SCAN MATCH` glob metacharacters so `prefix` matches only literally.
 #[cfg(any(feature = "redis", feature = "fred"))]
-pub(crate) fn is_counter_key(prefix: &str, key: &str) -> bool {
+fn scan_match_pattern(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 2);
+    for ch in prefix.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push_str(":*");
+    pattern
+}
+
+#[cfg(any(feature = "redis", feature = "fred"))]
+fn is_hashed_counter_under(prefix: &str, key: &str) -> bool {
     let Some(rest) = key.strip_prefix(prefix).and_then(|s| s.strip_prefix(':')) else {
         return false;
     };
@@ -129,6 +141,33 @@ pub(crate) fn is_counter_key(prefix: &str, key: &str) -> bool {
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && after_first.contains(':')
+}
+
+/// Returns `true` when `key` is a Barnacle rate-limit counter rather than an API key cache entry.
+///
+/// Checks both the fixed Barnacle counter namespaces (so a broad custom prefix like `"barnacle"`
+/// still preserves real counters) and `prefix` itself (for custom/test prefixes).
+#[cfg(any(feature = "redis", feature = "fred"))]
+pub(crate) fn is_counter_key(prefix: &str, key: &str) -> bool {
+    is_hashed_counter_under(BARNACLE_API_KEY_PREFIX, key)
+        || is_hashed_counter_under(BARNACLE_EMAIL_KEY_PREFIX, key)
+        || is_hashed_counter_under(prefix, key)
+        || (prefix != BARNACLE_IP_PREFIX
+            && key
+                .strip_prefix(BARNACLE_IP_PREFIX)
+                .is_some_and(|rest| rest.starts_with(':')))
+        || (prefix != BARNACLE_CUSTOM_PREFIX
+            && key
+                .strip_prefix(BARNACLE_CUSTOM_PREFIX)
+                .is_some_and(|rest| rest.starts_with(':')))
+}
+
+/// Whether a scanned key belongs literally to `prefix:` and is an API key cache entry (not a counter).
+#[cfg(any(feature = "redis", feature = "fred"))]
+fn is_deletable_cache_key(prefix: &str, key: &str) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(':'))
+        && !is_counter_key(prefix, key)
 }
 
 #[cfg(any(feature = "redis", feature = "fred"))]
@@ -392,7 +431,7 @@ impl RedisApiKeyStore {
         tracing::trace!("Invalidating all API keys from Redis cache");
 
         let mut conn = self.backend.get_connection().await?;
-        let pattern = format!("{}:*", self.key_prefix);
+        let pattern = scan_match_pattern(&self.key_prefix);
         let mut cursor: u64 = 0;
         let mut deleted_total: u32 = 0;
 
@@ -411,7 +450,7 @@ impl RedisApiKeyStore {
 
             let to_delete: Vec<String> = batch
                 .into_iter()
-                .filter(|key| !is_counter_key(&self.key_prefix, key))
+                .filter(|key| is_deletable_cache_key(&self.key_prefix, key))
                 .collect();
 
             if !to_delete.is_empty() {
@@ -654,7 +693,7 @@ impl FredApiKeyStore {
         tracing::trace!("Invalidating all API keys from Redis cache");
 
         let client = self.inner.pool.next_connected();
-        let pattern = format!("{}:*", self.inner.key_prefix);
+        let pattern = scan_match_pattern(&self.inner.key_prefix);
         let mut cursor = "0".to_string();
         let mut deleted_total: u32 = 0;
 
@@ -677,7 +716,7 @@ impl FredApiKeyStore {
 
             let to_delete: Vec<String> = batch
                 .into_iter()
-                .filter(|key| !is_counter_key(&self.inner.key_prefix, key))
+                .filter(|key| is_deletable_cache_key(&self.inner.key_prefix, key))
                 .collect();
 
             if !to_delete.is_empty() {
@@ -767,5 +806,61 @@ impl ApiKeyStore for StaticApiKeyStore {
 
     async fn get_rate_limit_config(&self, api_key: &str) -> Option<BarnacleConfig> {
         self.config.key_configs.get(api_key).cloned()
+    }
+}
+
+#[cfg(all(test, any(feature = "redis", feature = "fred")))]
+mod tests {
+    use super::*;
+    use crate::types::hash_api_key;
+
+    #[test]
+    fn scan_match_pattern_escapes_glob_metacharacters() {
+        assert_eq!(scan_match_pattern("tenant[1]*?\\"), r"tenant\[1\]\*\?\\:*");
+        assert_eq!(
+            scan_match_pattern("barnacle:api_keys"),
+            "barnacle:api_keys:*"
+        );
+    }
+
+    #[test]
+    fn deletable_cache_key_preserves_fixed_counters_even_with_broad_prefix() {
+        let h = hash_api_key("sk_test");
+        // Broad prefix "barnacle" must still preserve all fixed counter namespaces
+        assert!(!is_deletable_cache_key(
+            "barnacle",
+            &format!("barnacle:api_keys:{h}:GET:/data")
+        ));
+        assert!(!is_deletable_cache_key(
+            "barnacle",
+            &format!("barnacle:email:{h}:POST:/login")
+        ));
+        assert!(!is_deletable_cache_key(
+            "barnacle",
+            "barnacle:ip:1.2.3.4:GET:/data"
+        ));
+        assert!(!is_deletable_cache_key(
+            "barnacle",
+            "barnacle:custom:org1:*:api"
+        ));
+        // Actual cache entries under "barnacle" and default prefix are deletable
+        assert!(is_deletable_cache_key("barnacle", &format!("barnacle:{h}")));
+        assert!(is_deletable_cache_key(
+            "barnacle:api_keys",
+            &format!("barnacle:api_keys:{h}")
+        ));
+        assert!(is_deletable_cache_key(
+            "barnacle:api_keys",
+            &format!("barnacle:api_keys:config:{h}")
+        ));
+        // Literal prefix boundary prevents deleting sibling namespaces matched by unescaped globs
+        assert!(!is_deletable_cache_key(
+            "tenant[1]",
+            &format!("tenant1:{h}")
+        ));
+        assert!(is_deletable_cache_key(
+            "tenant[1]",
+            &format!("tenant[1]:{h}")
+        ));
     }
 }

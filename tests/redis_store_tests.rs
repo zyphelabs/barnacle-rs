@@ -351,3 +351,24 @@ async fn connection_manager_shares_counters_and_supports_reset_all() {
     assert_eq!(count(&buckets[0]).await, None);
     assert_eq!(count(&buckets[1]).await, None);
 }
+
+#[tokio::test]
+async fn duplicate_keys_in_single_increment_all_call_count_each_entry() {
+    let store = store();
+    let bucket = Bucket {
+        context: unique_context(),
+        max_requests: 2,
+        window: Duration::from_secs(30),
+    };
+    let batch = [bucket.clone(), bucket.clone()];
+
+    let first = store.increment_all(&batch).await.unwrap();
+    assert!(!first[0].exceeded && !first[1].exceeded);
+    assert_eq!(first[0].remaining, 1);
+    assert_eq!(first[1].remaining, 0);
+
+    // Count is now 2, so the next call must reject
+    let second = store.increment_all(&batch).await.unwrap();
+    assert!(second[0].exceeded && second[1].exceeded);
+    store.reset(&bucket.context).await.unwrap();
+}

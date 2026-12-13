@@ -270,3 +270,33 @@ async fn connection_manager_api_key_store_round_trips() {
     assert_eq!(store.invalidate_key(&api_key).await.unwrap(), 2);
     assert!(!store.validate_key(&api_key).await.unwrap().valid);
 }
+
+#[tokio::test]
+async fn invalidate_all_keys_escapes_glob_metacharacters_in_prefix() {
+    let suffix = Uuid::new_v4().simple();
+    let glob_prefix = format!("barnacle_glob_{suffix}[1]");
+    let sibling_prefix = format!("barnacle_glob_{suffix}1");
+    let api_key = unique_key();
+    let config = BarnacleConfig::new(5, Duration::from_secs(60));
+
+    let glob_store = store().with_key_prefix(glob_prefix);
+    let sibling_store = store().with_key_prefix(sibling_prefix);
+
+    glob_store
+        .save_key(&api_key, Some(&config), Some(300))
+        .await
+        .unwrap();
+    sibling_store
+        .save_key(&api_key, Some(&config), Some(300))
+        .await
+        .unwrap();
+
+    let deleted = glob_store.invalidate_all_keys().await.unwrap();
+    assert_eq!(deleted, 2);
+    assert!(!glob_store.validate_key(&api_key).await.unwrap().valid);
+    assert!(
+        sibling_store.validate_key(&api_key).await.unwrap().valid,
+        "glob metacharacters in prefix must not delete sibling namespaces"
+    );
+    sibling_store.invalidate_key(&api_key).await.unwrap();
+}

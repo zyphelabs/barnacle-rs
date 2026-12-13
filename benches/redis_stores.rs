@@ -69,7 +69,9 @@ fn bench_redis_stores(c: &mut Criterion) {
                                 store.increment_all(&buckets).await.unwrap();
                             } else {
                                 let futs = (0..conc).map(|_| store.increment_all(&buckets));
-                                join_all(futs).await;
+                                for result in join_all(futs).await {
+                                    result.unwrap();
+                                }
                             }
                         }
                     })
@@ -88,7 +90,9 @@ fn bench_redis_stores(c: &mut Criterion) {
                                 store.increment_all(&buckets).await.unwrap();
                             } else {
                                 let futs = (0..conc).map(|_| store.increment_all(&buckets));
-                                join_all(futs).await;
+                                for result in join_all(futs).await {
+                                    result.unwrap();
+                                }
                             }
                         }
                     })
@@ -107,7 +111,9 @@ fn bench_redis_stores(c: &mut Criterion) {
                                 store.increment_all(&buckets).await.unwrap();
                             } else {
                                 let futs = (0..conc).map(|_| store.increment_all(&buckets));
-                                join_all(futs).await;
+                                for result in join_all(futs).await {
+                                    result.unwrap();
+                                }
                             }
                         }
                     })
