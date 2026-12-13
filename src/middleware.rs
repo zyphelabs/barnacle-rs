@@ -1,9 +1,8 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, MatchedPath, OriginalUri, Request};
+use axum::http::header::{HeaderName, CONTENT_LENGTH};
 use axum::http::request::Parts;
-use axum::http::{
-    header::CONTENT_LENGTH, Extensions, HeaderMap, HeaderValue, Method, Response, StatusCode,
-};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use axum::response::IntoResponse;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde::de::DeserializeOwned;
@@ -18,9 +17,11 @@ use std::time::Duration;
 use tower::{Layer, Service};
 use tracing::{debug, info, warn};
 
-use crate::error::BarnacleError;
+use crate::error::{
+    BarnacleError, HEADER_RATELIMIT_LIMIT, HEADER_RATELIMIT_REMAINING, HEADER_RATELIMIT_RESET,
+};
 use crate::limits::{
-    strictest, Bucket, BucketState, DecisionOutcome, Identity, Limit, LimitOutcome, Mode,
+    strictest_with_exceeded, Bucket, DecisionOutcome, Identity, Limit, LimitOutcome, Mode,
     RateLimitDecision,
 };
 use crate::types::{
@@ -66,18 +67,10 @@ pub trait IdentityResolver<State>: Send + Sync {
     async fn identify(&self, parts: &Parts, state: &State) -> Option<Identity>;
 }
 
-/// [`IdentityResolver`] for the closures given to [`BarnacleLayerBuilder::with_identifier`]
-struct FnIdentifier<F>(F);
-
-#[async_trait::async_trait]
-impl<F, State> IdentityResolver<State> for FnIdentifier<F>
-where
-    F: Fn(&Parts, &State) -> Option<Identity> + Send + Sync,
-    State: Sync,
-{
-    async fn identify(&self, parts: &Parts, state: &State) -> Option<Identity> {
-        (self.0)(parts, state)
-    }
+/// Synchronous or asynchronous principal identifier, keeping sync closures off the heap future path
+enum Identifier<State> {
+    Sync(Box<dyn Fn(&Parts, &State) -> Option<Identity> + Send + Sync>),
+    Async(Box<dyn IdentityResolver<State>>),
 }
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -135,12 +128,20 @@ pub enum BarnacleLayerBuilderError {
     DuplicateLimitScope(String),
 }
 
+/// Compact summary returned by `Settings::count` so the full `Vec<BucketState>` is not
+/// retained across the inner handler future.
+struct CountOutcome {
+    /// Strictest limit values `(max_requests, remaining, reset_after_secs)` for response headers
+    header: Option<(u32, u32, u64)>,
+    exceeded: bool,
+}
+
 /// The callbacks that take the layer state
 struct Hooks<State> {
     state: State,
     api_key_validator: Option<Box<Validator<State>>>,
     request_modifier: Option<Box<Modifier<State>>>,
-    identifier: Option<Box<dyn IdentityResolver<State>>>,
+    identifier: Option<Identifier<State>>,
 }
 
 /// Everything the layer knows besides its store, shared by every clone of it
@@ -150,6 +151,7 @@ struct Settings<State> {
     scope: RateLimitScope,
     mode: Mode,
     api_key_config: ApiKeyConfig,
+    api_key_header: Option<HeaderName>,
     hooks: Option<Hooks<State>>,
     payload_key: Option<PayloadKey>,
     error_response: ErrorResponse,
@@ -168,7 +170,7 @@ pub struct BarnacleLayerBuilder<S = DefaultStore, State = ()> {
     state: Option<State>,
     api_key_validator: Option<Box<Validator<State>>>,
     request_modifier: Option<Box<Modifier<State>>>,
-    identifier: Option<Box<dyn IdentityResolver<State>>>,
+    identifier: Option<Identifier<State>>,
     settings: Settings<State>,
 }
 
@@ -250,18 +252,19 @@ where
     ///
     /// See [`IdentityResolver`] for where it runs and what `None` means; implement that
     /// trait and use [`Self::with_identity_resolver`] when resolving is asynchronous.
-    pub fn with_identifier<F>(self, identifier: F) -> Self
+    pub fn with_identifier<F>(mut self, identifier: F) -> Self
     where
         F: Fn(&Parts, &State) -> Option<Identity> + Send + Sync + 'static,
     {
-        self.with_identity_resolver(FnIdentifier(identifier))
+        self.identifier = Some(Identifier::Sync(Box::new(identifier)));
+        self
     }
     /// Asynchronous version of [`Self::with_identifier`].
     pub fn with_identity_resolver(
         mut self,
         resolver: impl IdentityResolver<State> + 'static,
     ) -> Self {
-        self.identifier = Some(Box::new(resolver));
+        self.identifier = Some(Identifier::Async(Box::new(resolver)));
         self
     }
     /// Read the key from the JSON body, as `T` (e.g. the email of a login request).
@@ -365,6 +368,14 @@ where
         if let Some(collision) = settings.colliding_scopes(&settings.limits) {
             return Err(BarnacleLayerBuilderError::DuplicateLimitScope(collision));
         }
+        settings.api_key_header = HeaderName::from_bytes(
+            settings
+                .api_key_config
+                .header_name
+                .to_ascii_lowercase()
+                .as_bytes(),
+        )
+        .ok();
         if self.api_key_validator.is_some()
             || self.request_modifier.is_some()
             || self.identifier.is_some()
@@ -423,6 +434,7 @@ where
                 scope: RateLimitScope::default(),
                 mode: Mode::default(),
                 api_key_config: ApiKeyConfig::default(),
+                api_key_header: None,
                 hooks: None,
                 payload_key: None,
                 error_response: error_response::<BarnacleError>,
@@ -464,27 +476,36 @@ async fn call_store<T>(
 /// Converts a rate limit error into the layer's error response, keeping the rate limit
 /// headers even if the error type drops them.
 fn rate_limited_response(respond: ErrorResponse, error: BarnacleError) -> Response<Body> {
-    let rate_limit_headers = error.rate_limit_headers();
+    let rate_limit_info = match &error {
+        BarnacleError::RateLimitExceeded {
+            remaining,
+            retry_after,
+            limit,
+        } => Some((*remaining, *retry_after, *limit)),
+        _ => None,
+    };
     let mut response = respond(error);
-    if let Some(rate_limit_headers) = rate_limit_headers {
-        let headers = response.headers_mut();
-        for (name, value) in rate_limit_headers.iter() {
-            if !headers.contains_key(name) {
-                headers.insert(name.clone(), value.clone());
-            }
-        }
+    if let Some((remaining, retry_after, limit)) = rate_limit_info {
+        BarnacleError::insert_rate_limit_headers_if_missing(
+            response.headers_mut(),
+            remaining,
+            retry_after,
+            limit,
+        );
     }
     response
 }
 
 /// `X-RateLimit-*` headers of a request that went through, for the strictest limit
-fn insert_rate_limit_headers(headers: &mut HeaderMap, max_requests: u32, state: &BucketState) {
-    headers.insert("X-RateLimit-Remaining", HeaderValue::from(state.remaining));
-    headers.insert("X-RateLimit-Limit", HeaderValue::from(max_requests));
-    headers.insert(
-        "X-RateLimit-Reset",
-        HeaderValue::from(state.reset_after.as_secs()),
-    );
+fn insert_rate_limit_headers(
+    headers: &mut HeaderMap,
+    max_requests: u32,
+    remaining: u32,
+    reset_after_secs: u64,
+) {
+    headers.insert(HEADER_RATELIMIT_REMAINING, HeaderValue::from(remaining));
+    headers.insert(HEADER_RATELIMIT_LIMIT, HeaderValue::from(max_requests));
+    headers.insert(HEADER_RATELIMIT_RESET, HeaderValue::from(reset_after_secs));
 }
 
 /// The client IP strategy of the innermost Barnacle layer, stored in the request
@@ -544,30 +565,30 @@ fn resolve_client_ip(
 
             // The rightmost entries were appended by our proxies: the first entry that
             // is not a trusted proxy is the client, anything left of it is client input.
-            let hops: Vec<&str> = headers
+            let mut leftmost_trusted: Option<IpAddr> = None;
+            for hop in headers
                 .get_all("x-forwarded-for")
                 .iter()
+                .rev()
                 .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(','))
+                .flat_map(|value| value.rsplit(','))
                 .map(str::trim)
                 .filter(|hop| !hop.is_empty())
-                .collect();
-            let mut leftmost_trusted = None;
-            for hop in hops.iter().rev() {
+            {
                 match parse_hop(hop) {
                     Some(ip) => {
                         let ip = ip.to_canonical();
                         if !is_trusted(&ip) {
                             return Some(ip.to_string());
                         }
-                        leftmost_trusted = Some(ip.to_string());
+                        leftmost_trusted = Some(ip);
                     }
                     // Not an address (e.g. a client value relayed as is): nothing left
                     // of it can be trusted, and it must not become a bucket key
                     None => break,
                 }
             }
-            leftmost_trusted.or_else(|| peer.map(|ip| ip.to_string()))
+            leftmost_trusted.or(peer).map(|ip| ip.to_string())
         }
     }
 }
@@ -794,17 +815,19 @@ impl<State> Settings<State> {
         &self,
         key: &BarnacleKey,
         limits: &[Limit],
+        check_collisions: bool,
         parts: &Parts,
         current_path: &str,
     ) -> Result<Vec<Bucket>, BarnacleError> {
         // Counting one counter twice in the same script would double count it. The layer's
-        // limits were checked by `build`, an identity's are checked here, on the scopes
-        // rather than the contexts so that the answer doesn't depend on the route.
-        if let Some(collision) = self.colliding_scopes(limits) {
-            return Err(BarnacleError::configuration_error(format!(
-                "Two limits can count the same bucket ({collision}): give each limit its own \
-                 scope; Path and Route share a bucket on routes without parameters"
-            )));
+        // limits were already checked by `build`, so only dynamic identity limits need this check.
+        if check_collisions {
+            if let Some(collision) = self.colliding_scopes(limits) {
+                return Err(BarnacleError::configuration_error(format!(
+                    "Two limits can count the same bucket ({collision}): give each limit its own \
+                     scope; Path and Route share a bucket on routes without parameters"
+                )));
+            }
         }
         Ok(limits
             .iter()
@@ -829,9 +852,11 @@ where
         state: &State,
         parts: &Parts,
     ) -> Result<Option<String>, Response<Body>> {
-        let api_key = parts
-            .headers
-            .get(self.api_key_config.header_name.as_str())
+        let header_value = match &self.api_key_header {
+            Some(name) => parts.headers.get(name),
+            None => parts.headers.get(self.api_key_config.header_name.as_str()),
+        };
+        let api_key = header_value
             .and_then(|h| h.to_str().ok())
             .unwrap_or("")
             .to_owned();
@@ -1016,16 +1041,16 @@ where
         Ok((key, Body::from(bytes)))
     }
 
-    /// Counts the request in every bucket. Returns the state of each bucket, `None` when
-    /// the store failed and the request goes through uncounted, or the response when
-    /// the request is rejected.
+    /// Counts the request in every bucket. Returns the strictest header summary and
+    /// whether any limit was exceeded, `None` when the store failed and the request goes
+    /// through uncounted, or the response when the request is rejected.
     async fn count<S: BarnacleStore>(
         &self,
         store: &S,
         key: &BarnacleKey,
         limits: &[Limit],
         buckets: &[Bucket],
-    ) -> Result<Option<Vec<BucketState>>, Response<Body>> {
+    ) -> Result<Option<CountOutcome>, Response<Body>> {
         let states = call_store(self.store_timeout, store.increment_all(buckets))
             .await
             .and_then(|states| {
@@ -1049,7 +1074,9 @@ where
             }
         };
 
-        let outcome = self.decision_outcome(states.iter().any(|state| state.exceeded));
+        let strictest_result = strictest_with_exceeded(&states);
+        let exceeded = strictest_result.is_some_and(|(_, exceeded)| exceeded);
+        let outcome = self.decision_outcome(exceeded);
         self.report(key, outcome, || {
             limits
                 .iter()
@@ -1067,8 +1094,8 @@ where
                 .collect()
         });
 
-        match (outcome, strictest(&states)) {
-            (DecisionOutcome::Rejected, Some(index)) => {
+        match (outcome, strictest_result) {
+            (DecisionOutcome::Rejected, Some((index, _))) => {
                 debug!("Rate limit exceeded for key {:?}", key);
                 let error = BarnacleError::rate_limit_exceeded(
                     0,
@@ -1083,9 +1110,28 @@ where
                     key.kind(),
                     key.hashed()
                 );
-                Ok(Some(states))
+                let header = strictest_result.map(|(index, _)| {
+                    (
+                        buckets[index].max_requests,
+                        states[index].remaining,
+                        states[index].reset_after.as_secs(),
+                    )
+                });
+                Ok(Some(CountOutcome {
+                    header,
+                    exceeded: true,
+                }))
             }
-            _ => Ok(Some(states)),
+            _ => {
+                let header = strictest_result.map(|(index, _)| {
+                    (
+                        buckets[index].max_requests,
+                        states[index].remaining,
+                        states[index].reset_after.as_secs(),
+                    )
+                });
+                Ok(Some(CountOutcome { header, exceeded }))
+            }
         }
     }
 
@@ -1105,16 +1151,9 @@ where
             ResetOnSuccess::Multiple(_, contexts) => contexts.as_slice(),
             _ => &[],
         };
-        let contexts = buckets.iter().map(|bucket| bucket.context.clone()).chain(
-            extra_contexts.iter().cloned().map(|mut context| {
-                if context.key == BarnacleKey::Custom(NO_KEY.to_string()) {
-                    context.key = key.clone();
-                }
-                context
-            }),
-        );
-        for context in contexts {
-            match call_store(self.store_timeout, store.reset(&context)).await {
+        if extra_contexts.is_empty() && buckets.len() == 1 {
+            let context = &buckets[0].context;
+            match call_store(self.store_timeout, store.reset(context)).await {
                 Ok(_) => debug!(
                     "Rate limit reset for key {:?} after successful request (status: {}) path: {}",
                     context.key, status_code, context.path
@@ -1124,6 +1163,39 @@ where
                     context.key, e, context.path
                 ),
             }
+            return;
+        }
+        let mut contexts = Vec::with_capacity(buckets.len() + extra_contexts.len());
+        for bucket in buckets {
+            contexts.push(bucket.context.clone());
+        }
+        for context in extra_contexts {
+            let mut context = context.clone();
+            if matches!(&context.key, BarnacleKey::Custom(k) if k == NO_KEY) {
+                context.key = key.clone();
+            }
+            contexts.push(context);
+        }
+        match call_store(self.store_timeout, store.reset_all(&contexts)).await {
+            Ok(_) => debug!(
+                "Rate limit reset for {} bucket(s) after successful request (status: {})",
+                contexts.len(),
+                status_code
+            ),
+            Err(e) => warn!(
+                "Failed to reset {} rate limit bucket(s) for key {:?}: {}",
+                contexts.len(),
+                key,
+                e
+            ),
+        }
+    }
+
+    fn insert_ip_strategy_extension(&self, extensions: &mut Extensions) {
+        if !matches!(self.client_ip_strategy.as_ref(), ClientIpStrategy::Legacy)
+            || extensions.get::<ClientIpStrategyExtension>().is_some()
+        {
+            extensions.insert(ClientIpStrategyExtension(self.client_ip_strategy.clone()));
         }
     }
 
@@ -1140,10 +1212,13 @@ where
         B::Error: Into<axum::BoxError>,
     {
         let (mut parts, body) = req.into_parts();
-        let current_path = request_path(&parts).to_owned();
-        parts
-            .extensions
-            .insert(ClientIpStrategyExtension(self.client_ip_strategy.clone()));
+        let has_modifier = self
+            .hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.request_modifier.is_some());
+        // Only copy the path up front when a modifier might rewrite the URI
+        let saved_path = has_modifier.then(|| request_path(&parts).to_owned());
+        self.insert_ip_strategy_extension(&mut parts.extensions);
 
         let mut api_key = None;
         let mut identity = None;
@@ -1167,14 +1242,19 @@ where
                 };
                 // A modifier that rebuilds the parts may have dropped the extension the
                 // public `client_ip` helpers read, in the key extractor or in the handler
-                parts
-                    .extensions
-                    .insert(ClientIpStrategyExtension(self.client_ip_strategy.clone()));
+                self.insert_ip_strategy_extension(&mut parts.extensions);
             }
             if let Some(identifier) = &hooks.identifier {
-                identity = identifier.identify(&parts, &hooks.state).await;
+                identity = match identifier {
+                    Identifier::Sync(f) => f(&parts, &hooks.state),
+                    Identifier::Async(resolver) => resolver.identify(&parts, &hooks.state).await,
+                };
             }
         }
+
+        let current_path: &str = saved_path
+            .as_deref()
+            .unwrap_or_else(|| request_path(&parts));
 
         let (key, limits, body) = match identity {
             Some(Identity { key, limits }) => (
@@ -1182,13 +1262,14 @@ where
                 limits.map_or(Cow::Borrowed(self.limits.as_slice()), Cow::Owned),
                 Body::new(body),
             ),
-            None => match self.request_key(&parts, body, api_key, &current_path).await {
+            None => match self.request_key(&parts, body, api_key, current_path).await {
                 Ok((key, body)) => (key, Cow::Borrowed(self.limits.as_slice()), body),
                 Err(response) => return Ok(response),
             },
         };
 
-        let buckets = match self.buckets(&key, &limits, &parts, &current_path) {
+        let check_collisions = matches!(&limits, Cow::Owned(_)) && limits.len() > 1;
+        let buckets = match self.buckets(&key, &limits, check_collisions, &parts, current_path) {
             Ok(buckets) => buckets,
             // Shadow mode never rejects: the request goes through uncounted
             Err(error) if self.mode == Mode::Shadow => {
@@ -1201,31 +1282,48 @@ where
             }
         };
         // An identity with no limits is not rate limited
-        let states = if buckets.is_empty() {
+        let count_outcome = if buckets.is_empty() {
             None
         } else {
             match self.count(&store, &key, &limits, &buckets).await {
-                Ok(states) => states,
+                Ok(outcome) => outcome,
                 Err(response) => return Ok(response),
+            }
+        };
+        // Drop limits, saved_path, and (when reset is not needed) key/buckets before running
+        // the inner handler so they are not retained across the handler future
+        drop(limits);
+        drop(saved_path);
+        let reset_state = match &count_outcome {
+            // A request over a limit only gets here in shadow mode: enforcing would have
+            // rejected it before the handler, so it must not reset the counters either
+            Some(outcome)
+                if !outcome.exceeded && !matches!(self.reset_on_success, ResetOnSuccess::Not) =>
+            {
+                Some((key, buckets))
+            }
+            _ => {
+                drop(key);
+                drop(buckets);
+                None
             }
         };
 
         let mut response = inner.call(Request::from_parts(parts, body)).await?;
 
-        // Without states nothing was counted: no counter to report or reset
-        let Some(states) = states else {
+        // Without count_outcome nothing was counted: no counter to report or reset
+        let Some(outcome) = count_outcome else {
             return Ok(response);
         };
-        if let Some(index) = strictest(&states) {
+        if let Some((max_requests, remaining, reset_after_secs)) = outcome.header {
             insert_rate_limit_headers(
                 response.headers_mut(),
-                buckets[index].max_requests,
-                &states[index],
+                max_requests,
+                remaining,
+                reset_after_secs,
             );
         }
-        // A request over a limit only gets here in shadow mode: enforcing would have
-        // rejected it before the handler, so it must not reset the counters either
-        if !states.iter().any(|state| state.exceeded) {
+        if let Some((key, buckets)) = reset_state {
             self.reset_counters(&store, &key, &buckets, response.status().as_u16())
                 .await;
         }
@@ -1268,7 +1366,8 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
-        let inner = self.inner.clone();
+        let clone = self.inner.clone();
+        let inner = std::mem::replace(&mut self.inner, clone);
         let store = self.store.clone();
         let settings = self.settings.clone();
         Box::pin(async move { settings.handle(store, inner, req).await })

@@ -157,29 +157,49 @@ pub struct LimitOutcome {
     pub exceeded: bool,
 }
 
+/// Single-pass computation of the strictest bucket index and whether any bucket was exceeded.
+///
+/// Over the limit, that is the exceeded limit that resets last (last index on ties).
+/// Otherwise it is the one with the fewest requests left, the one resetting last on a tie
+/// (first index on ties).
+pub(crate) fn strictest_with_exceeded(states: &[BucketState]) -> Option<(usize, bool)> {
+    let mut best_exceeded: Option<(usize, Duration)> = None;
+    let mut best_allowed: Option<(usize, u32, Duration)> = None;
+
+    for (index, state) in states.iter().enumerate() {
+        if state.exceeded {
+            if best_exceeded.is_none_or(|(_, best_reset)| state.reset_after >= best_reset) {
+                best_exceeded = Some((index, state.reset_after));
+            }
+        } else if best_exceeded.is_none() {
+            let is_stricter = match best_allowed {
+                None => true,
+                Some((_, best_remaining, best_reset)) => {
+                    state.remaining < best_remaining
+                        || (state.remaining == best_remaining && state.reset_after > best_reset)
+                }
+            };
+            if is_stricter {
+                best_allowed = Some((index, state.remaining, state.reset_after));
+            }
+        }
+    }
+
+    if let Some((index, _)) = best_exceeded {
+        Some((index, true))
+    } else {
+        best_allowed.map(|(index, _, _)| (index, false))
+    }
+}
+
 /// Index of the limit the rate limit headers report: the one that decides when the
 /// client can send again.
 ///
 /// Over the limit, that is the exceeded limit that resets last. Otherwise it is the one
 /// with the fewest requests left, the one resetting last on a tie.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn strictest(states: &[BucketState]) -> Option<usize> {
-    let exceeded = states
-        .iter()
-        .enumerate()
-        .filter(|(_, state)| state.exceeded)
-        .max_by_key(|(_, state)| state.reset_after);
-    if let Some((index, _)) = exceeded {
-        return Some(index);
-    }
-    states
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            a.remaining
-                .cmp(&b.remaining)
-                .then(b.reset_after.cmp(&a.reset_after))
-        })
-        .map(|(index, _)| index)
+    strictest_with_exceeded(states).map(|(index, _)| index)
 }
 
 #[cfg(test)]

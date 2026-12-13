@@ -22,7 +22,7 @@ fred = ["dep:fred"]
 [dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-redis = { version = "0.32", features = ["tokio-comp"], optional = true }
+redis = { version = "0.32", features = ["tokio-comp", "connection-manager"], optional = true }
 deadpool-redis = { version = "0.22", features = [
     "rt_tokio_1",
 ], optional = true }
@@ -39,14 +39,23 @@ anyhow = "1.0"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4"] }
-futures = "0.3"
 sha2 = "0.10"
 ipnet = "2"
 
 [dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+criterion = { version = "0.5", features = ["async_tokio"] }
+futures = "0.3"
 reqwest = { version = "0.12", features = ["json"] }
-tokio-test = "0.4"
 tower-http = { version = "0.6", features = ["trace"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[[bench]]
+name = "hot_path"
+harness = false
+
+[[bench]]
+name = "redis_stores"
+harness = false
+required-features = ["redis", "fred"]

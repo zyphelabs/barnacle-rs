@@ -1925,3 +1925,175 @@ mod shadow {
         assert_eq!(decisions[1].limits[0].bucket, "/a");
     }
 }
+
+mod performance_and_correctness_regressions {
+    use super::*;
+    use axum::response::{IntoResponse, Response};
+    use http_body_util::BodyExt;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tower::{Layer, Service};
+
+    /// Stateful service that panics if `call()` is invoked on an instance that never
+    /// received `poll_ready()` (e.g. a fresh clone).
+    #[derive(Default)]
+    struct RequireReadyService {
+        ready: bool,
+    }
+
+    impl Clone for RequireReadyService {
+        fn clone(&self) -> Self {
+            Self { ready: false }
+        }
+    }
+
+    impl Service<Request<Body>> for RequireReadyService {
+        type Response = Response<Body>;
+        type Error = std::convert::Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.ready = true;
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: Request<Body>) -> Self::Future {
+            assert!(
+                self.ready,
+                "Service::call was invoked on a clone that did not receive poll_ready"
+            );
+            self.ready = false;
+            Box::pin(async { Ok(StatusCode::OK.into_response()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn tower_service_calls_the_ready_inner_instance_not_a_fresh_clone() {
+        let layer: BarnacleLayer<MemoryStore> = BarnacleLayer::builder()
+            .with_store(MemoryStore::default())
+            .with_config(limit(10))
+            .build()
+            .unwrap();
+        let mut service = layer.layer(RequireReadyService::default());
+
+        let ready = std::future::poll_fn(|cx| {
+            <barnacle_rs::BarnacleMiddleware<RequireReadyService, MemoryStore> as Service<
+                Request<Body>,
+            >>::poll_ready(&mut service, cx)
+        })
+        .await;
+        assert!(ready.is_ok());
+        let resp = service
+            .call(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn error_into_response_matches_to_json_value_and_sets_headers() {
+        let cases = [
+            BarnacleError::rate_limit_exceeded(0, 42, 100),
+            BarnacleError::PayloadTooLarge { limit: 1024 },
+            BarnacleError::custom("custom msg", Some(StatusCode::IM_A_TEAPOT)),
+            BarnacleError::store_error("redis down"),
+        ];
+        for err in cases {
+            let expected_json = err.to_json_value();
+            let expected_status = err.status_code();
+            let expected_headers = err.rate_limit_headers();
+            let resp = err.into_response();
+
+            assert_eq!(resp.status(), expected_status);
+            assert_eq!(resp.headers().get("x-barnacle-error").unwrap(), "true");
+            if let Some(rl) = expected_headers {
+                for (name, value) in &rl {
+                    assert_eq!(resp.headers().get(name), Some(value));
+                }
+            }
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let actual_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(actual_json, expected_json);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct BatchResetRecorder {
+        inner: MemoryStore,
+        reset_all_calls: Arc<AtomicUsize>,
+        reset_all_last_len: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl BarnacleStore for BatchResetRecorder {
+        async fn increment(
+            &self,
+            context: &BarnacleContext,
+            config: &BarnacleConfig,
+        ) -> Result<BarnacleResult, BarnacleError> {
+            self.inner.increment(context, config).await
+        }
+
+        async fn increment_all(
+            &self,
+            buckets: &[Bucket],
+        ) -> Result<Vec<BucketState>, BarnacleError> {
+            self.inner.increment_all(buckets).await
+        }
+
+        async fn reset(&self, context: &BarnacleContext) -> Result<(), BarnacleError> {
+            self.inner.reset(context).await
+        }
+
+        async fn reset_all(&self, contexts: &[BarnacleContext]) -> Result<(), BarnacleError> {
+            self.reset_all_calls.fetch_add(1, Ordering::SeqCst);
+            self.reset_all_last_len
+                .store(contexts.len(), Ordering::SeqCst);
+            for ctx in contexts {
+                self.inner.reset(ctx).await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_on_success_multiple_uses_single_reset_all_batch() {
+        let store = BatchResetRecorder::default();
+        let layer: BarnacleLayer<BatchResetRecorder> = BarnacleLayer::builder()
+            .with_store(store.clone())
+            .with_limits([
+                Limit::new(5, Duration::from_secs(60))
+                    .with_scope(RateLimitScope::Named("burst".into())),
+                Limit::new(50, Duration::from_secs(3600))
+                    .with_scope(RateLimitScope::Named("sustained".into())),
+            ])
+            .with_reset_on_success(ResetOnSuccess::Multiple(
+                Some(vec![200]),
+                vec![BarnacleContext::with_path_and_method("/extra", "POST")],
+            ))
+            .build()
+            .unwrap();
+        let app = Router::new()
+            .route("/login", get(|| async { "ok" }))
+            .route_layer(layer);
+
+        let resp = send(
+            &app,
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(store.reset_all_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.reset_all_last_len.load(Ordering::SeqCst), 3);
+    }
+}

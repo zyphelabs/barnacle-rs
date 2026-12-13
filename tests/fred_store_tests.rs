@@ -341,3 +341,78 @@ async fn concurrent_requests_are_counted_all_or_nothing() {
 async fn increment_all_with_no_buckets_touches_nothing() {
     assert!(store().await.increment_all(&[]).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn zero_max_requests_rejects_cold_key_without_creating_it() {
+    let store = store().await;
+    let context = unique_context();
+    let config = limit(0, 30);
+
+    let err = store.increment(&context, &config).await.unwrap_err();
+    assert!(matches!(
+        err,
+        BarnacleError::RateLimitExceeded {
+            remaining: 0,
+            retry_after: 30,
+            limit: 0
+        }
+    ));
+    let exists: i64 = store.pool().exists(redis_key(&context)).await.unwrap();
+    assert_eq!(
+        exists, 0,
+        "cold key with max_requests=0 must not be created"
+    );
+}
+
+#[tokio::test]
+async fn reset_all_clears_multiple_buckets_in_one_call() {
+    let store = store().await;
+    let buckets = tight_and_loose();
+
+    store.increment_all(&buckets).await.unwrap();
+    assert_eq!(count(&store, &buckets[0]).await, Some(1));
+    assert_eq!(count(&store, &buckets[1]).await, Some(1));
+
+    let contexts: Vec<_> = buckets.iter().map(|b| b.context.clone()).collect();
+    store.reset_all(&contexts).await.unwrap();
+    assert_eq!(count(&store, &buckets[0]).await, None);
+    assert_eq!(count(&store, &buckets[1]).await, None);
+}
+
+#[tokio::test]
+async fn fred_api_key_store_round_trips_and_preserves_counters() {
+    use barnacle_rs::{ApiKeyStore, FredApiKeyStore};
+
+    let counter_store = store().await;
+    let prefix = format!("barnacle:fred_api_keys_test_{}", Uuid::new_v4().simple());
+    let key_store =
+        FredApiKeyStore::new(counter_store.pool().clone()).with_key_prefix(prefix.clone());
+    let api_key = format!("fred-key-{}", Uuid::new_v4());
+    let cfg = limit(9, 45);
+
+    key_store
+        .save_key(&api_key, Some(&cfg), Some(300))
+        .await
+        .unwrap();
+    let validated = key_store.validate_key(&api_key).await.unwrap();
+    assert!(validated.valid);
+    assert_eq!(validated.rate_limit_config.unwrap().max_requests, 9);
+
+    let counter_key = format!("{prefix}:{}:GET:/fred/test", hash_api_key(&api_key));
+    let _: () = counter_store
+        .pool()
+        .set(&counter_key, 4, None, None, false)
+        .await
+        .unwrap();
+
+    let deleted = key_store.invalidate_all_keys().await.unwrap();
+    assert_eq!(deleted, 2);
+    assert!(!key_store.validate_key(&api_key).await.unwrap().valid);
+    let counter_val: Option<i64> = counter_store.pool().get(&counter_key).await.unwrap();
+    assert_eq!(
+        counter_val,
+        Some(4),
+        "invalidate_all_keys must preserve rate-limit counters"
+    );
+    let _: () = counter_store.pool().del(&counter_key).await.unwrap();
+}

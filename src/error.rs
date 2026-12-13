@@ -1,10 +1,20 @@
 use axum::{
-    http::{header::RETRY_AFTER, HeaderMap, StatusCode},
+    http::{
+        header::{HeaderName, HeaderValue, RETRY_AFTER},
+        HeaderMap, StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Serialize;
 use serde_json::json;
 use thiserror::Error;
+
+pub(crate) const HEADER_RATELIMIT_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
+pub(crate) const HEADER_RATELIMIT_REMAINING: HeaderName =
+    HeaderName::from_static("x-ratelimit-remaining");
+pub(crate) const HEADER_RATELIMIT_RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
+const HEADER_BARNACLE_ERROR: HeaderName = HeaderName::from_static("x-barnacle-error");
 
 /// Main error type for the Barnacle library
 #[derive(Error, Debug)]
@@ -244,13 +254,34 @@ impl BarnacleError {
         else {
             return None;
         };
-        let mut headers = HeaderMap::new();
-        headers.insert(RETRY_AFTER, to_header_value(retry_after));
-        headers.insert("X-RateLimit-Remaining", to_header_value(remaining));
-        headers.insert("X-RateLimit-Limit", to_header_value(limit));
+        let mut headers = HeaderMap::with_capacity(4);
+        headers.insert(RETRY_AFTER, HeaderValue::from(*retry_after));
+        headers.insert(HEADER_RATELIMIT_REMAINING, HeaderValue::from(*remaining));
+        headers.insert(HEADER_RATELIMIT_LIMIT, HeaderValue::from(*limit));
         // X-RateLimit-Reset follows Barnacle's convention: seconds until reset (same as Retry-After)
-        headers.insert("X-RateLimit-Reset", to_header_value(retry_after));
+        headers.insert(HEADER_RATELIMIT_RESET, HeaderValue::from(*retry_after));
         Some(headers)
+    }
+
+    /// Inserts rate-limit headers directly into `headers`, avoiding an intermediate `HeaderMap`.
+    pub(crate) fn insert_rate_limit_headers_if_missing(
+        headers: &mut HeaderMap,
+        remaining: u32,
+        retry_after: u64,
+        limit: u32,
+    ) {
+        if !headers.contains_key(&RETRY_AFTER) {
+            headers.insert(RETRY_AFTER, HeaderValue::from(retry_after));
+        }
+        if !headers.contains_key(&HEADER_RATELIMIT_REMAINING) {
+            headers.insert(HEADER_RATELIMIT_REMAINING, HeaderValue::from(remaining));
+        }
+        if !headers.contains_key(&HEADER_RATELIMIT_LIMIT) {
+            headers.insert(HEADER_RATELIMIT_LIMIT, HeaderValue::from(limit));
+        }
+        if !headers.contains_key(&HEADER_RATELIMIT_RESET) {
+            headers.insert(HEADER_RATELIMIT_RESET, HeaderValue::from(retry_after));
+        }
     }
 
     /// Convert this error into a JSON representation
@@ -328,31 +359,93 @@ impl BarnacleError {
     }
 }
 
-/// Helper function to safely convert values to HeaderValue
-fn to_header_value<T: ToString>(value: T) -> axum::http::HeaderValue {
-    value
-        .to_string()
-        .parse()
-        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("0"))
+struct DisplayAsStr<'a>(&'a BarnacleError);
+
+impl Serialize for DisplayAsStr<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self.0)
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'static str,
+    message: DisplayAsStr<'a>,
+    #[serde(rename = "type")]
+    error_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<ErrorDetails>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ErrorDetails {
+    RateLimit {
+        remaining: u32,
+        retry_after: u64,
+        limit: u32,
+    },
+    PayloadTooLarge {
+        limit: usize,
+    },
+    Empty {},
 }
 
 /// Implement IntoResponse for Axum integration
 impl IntoResponse for BarnacleError {
     fn into_response(self) -> Response {
         let status = self.status_code();
-        let mut response = Json(self.to_json_value()).into_response();
+        let details = match &self {
+            BarnacleError::RateLimitExceeded {
+                remaining,
+                retry_after,
+                limit,
+            } => Some(ErrorDetails::RateLimit {
+                remaining: *remaining,
+                retry_after: *retry_after,
+                limit: *limit,
+            }),
+            BarnacleError::PayloadTooLarge { limit } => {
+                Some(ErrorDetails::PayloadTooLarge { limit: *limit })
+            }
+            BarnacleError::Custom { .. } => Some(ErrorDetails::Empty {}),
+            _ => None,
+        };
+        let payload = ErrorEnvelope {
+            error: ErrorBody {
+                code: self.error_code(),
+                message: DisplayAsStr(&self),
+                error_type: self.error_type(),
+                details,
+            },
+        };
+        let mut response = Json(payload).into_response();
 
         // Set status code
         *response.status_mut() = status;
 
-        // Add rate limit headers for rate limit errors
-        if let Some(rate_limit_headers) = self.rate_limit_headers() {
-            response.headers_mut().extend(rate_limit_headers);
+        // Add rate limit headers directly without allocating an intermediate HeaderMap
+        if let BarnacleError::RateLimitExceeded {
+            remaining,
+            retry_after,
+            limit,
+        } = self
+        {
+            let headers = response.headers_mut();
+            headers.insert(RETRY_AFTER, HeaderValue::from(retry_after));
+            headers.insert(HEADER_RATELIMIT_REMAINING, HeaderValue::from(remaining));
+            headers.insert(HEADER_RATELIMIT_LIMIT, HeaderValue::from(limit));
+            headers.insert(HEADER_RATELIMIT_RESET, HeaderValue::from(retry_after));
         }
 
         response
             .headers_mut()
-            .insert("X-Barnacle-Error", to_header_value("true"));
+            .insert(HEADER_BARNACLE_ERROR, HeaderValue::from_static("true"));
 
         response
     }

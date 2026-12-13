@@ -303,3 +303,72 @@ async fn concurrent_requests_are_counted_all_or_nothing() {
 async fn increment_all_with_no_buckets_touches_nothing() {
     assert!(store().increment_all(&[]).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn zero_max_requests_rejects_cold_key_without_creating_it() {
+    let store = store();
+    let context = unique_context();
+    let config = limit(0, 30);
+
+    let err = store.increment(&context, &config).await.unwrap_err();
+    assert!(matches!(
+        err,
+        BarnacleError::RateLimitExceeded {
+            remaining: 0,
+            retry_after: 30,
+            limit: 0
+        }
+    ));
+    let mut conn = connection().await;
+    let exists: i64 = deadpool_redis::redis::cmd("EXISTS")
+        .arg(redis_key(&context))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        exists, 0,
+        "cold key with max_requests=0 must not be created"
+    );
+}
+
+#[tokio::test]
+async fn connection_manager_shares_counters_and_supports_reset_all() {
+    let mgr_store = RedisBarnacleStore::connect(REDIS_URL).await.unwrap();
+    let pool_store = store();
+    let buckets = tight_and_loose();
+
+    let states = mgr_store.increment_all(&buckets).await.unwrap();
+    assert_eq!(states[0].remaining, 4);
+    assert_eq!(states[1].remaining, 99);
+
+    // Same counters visible through deadpool store
+    let states = pool_store.increment_all(&buckets).await.unwrap();
+    assert_eq!(states[0].remaining, 3);
+    assert_eq!(states[1].remaining, 98);
+
+    let contexts: Vec<_> = buckets.iter().map(|b| b.context.clone()).collect();
+    mgr_store.reset_all(&contexts).await.unwrap();
+    assert_eq!(count(&buckets[0]).await, None);
+    assert_eq!(count(&buckets[1]).await, None);
+}
+
+#[tokio::test]
+async fn duplicate_keys_in_single_increment_all_call_count_each_entry() {
+    let store = store();
+    let bucket = Bucket {
+        context: unique_context(),
+        max_requests: 2,
+        window: Duration::from_secs(30),
+    };
+    let batch = [bucket.clone(), bucket.clone()];
+
+    let first = store.increment_all(&batch).await.unwrap();
+    assert!(!first[0].exceeded && !first[1].exceeded);
+    assert_eq!(first[0].remaining, 1);
+    assert_eq!(first[1].remaining, 0);
+
+    // Count is now 2, so the next call must reject
+    let second = store.increment_all(&batch).await.unwrap();
+    assert!(second[0].exceeded && second[1].exceeded);
+    store.reset(&bucket.context).await.unwrap();
+}

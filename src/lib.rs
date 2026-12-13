@@ -77,12 +77,16 @@ pub use types::{
 };
 
 // Redis-specific exports (only available with "redis" feature)
+#[cfg(feature = "fred")]
+pub use api_key_store::FredApiKeyStore;
 #[cfg(feature = "redis")]
 pub use api_key_store::RedisApiKeyStore;
 #[cfg(feature = "fred")]
 pub use fred;
 #[cfg(feature = "fred")]
 pub use fred_store::{FredBarnacleStore, FredPoolOptions};
+#[cfg(feature = "redis")]
+pub use redis;
 #[cfg(feature = "redis")]
 pub use redis_store::{RedisBarnacleStore, RedisPoolOptions};
 // Re-export commonly used external dependencies (only with redis feature)
@@ -109,6 +113,26 @@ pub trait BarnacleStore: Clone + Send + Sync {
     ) -> Result<types::BarnacleResult, BarnacleError>;
     /// Resets the counter for the key (e.g., after successful login).
     async fn reset(&self, context: &BarnacleContext) -> Result<(), BarnacleError>;
+
+    /// Resets the counters for multiple contexts in one batch.
+    ///
+    /// Redis-backed stores override this with a single multi-key `DEL` (one round trip
+    /// instead of one per context). The default implementation calls [`Self::reset`] for
+    /// each context sequentially so custom stores continue to work unchanged.
+    async fn reset_all(&self, contexts: &[BarnacleContext]) -> Result<(), BarnacleError> {
+        let mut first_error = None;
+        for context in contexts {
+            if let Err(err) = self.reset(context).await {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
 
     /// Reads the counter for the key without incrementing it.
     ///
