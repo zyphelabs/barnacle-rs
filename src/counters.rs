@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::{
     error::BarnacleError,
     limits::{Bucket, BucketState},
-    types::{hash_api_key, BarnacleConfig, BarnacleContext, BarnacleKey, BarnacleResult},
+    types::{sha256_hex_bytes, BarnacleConfig, BarnacleContext, BarnacleKey, BarnacleResult},
     BARNACLE_API_KEY_PREFIX, BARNACLE_CUSTOM_PREFIX, BARNACLE_EMAIL_KEY_PREFIX, BARNACLE_IP_PREFIX,
 };
 
@@ -22,40 +22,89 @@ use crate::{
 ///
 /// Every key must live in the same hash slot, so this is not supported on Redis Cluster.
 pub(crate) const INCREMENT_ALL_SCRIPT: &str = r#"
-local allowed = 1
-local counts, ttls, windows, exceeded = {}, {}, {}, {}
-for i = 1, #KEYS do
-  local max = tonumber(ARGV[2 * i - 1])
-  local window = tonumber(ARGV[2 * i])
-  local current = tonumber(redis.call('GET', KEYS[i]) or '0')
-  local ttl = redis.call('TTL', KEYS[i])
+local n = #KEYS
+if n == 1 then
+  local max = tonumber(ARGV[1])
+  local window = tonumber(ARGV[2])
+  local raw = redis.call('GET', KEYS[1])
+  if not raw then
+    if max == 0 then
+      return {0, 1, 0, window}
+    end
+    redis.call('SET', KEYS[1], 1, 'EX', window)
+    return {1, 0, 1, window}
+  end
+  local current = tonumber(raw)
+  local ttl = redis.call('TTL', KEYS[1])
   if ttl == -1 then
-    redis.call('EXPIRE', KEYS[i], window)
+    redis.call('EXPIRE', KEYS[1], window)
     ttl = window
   end
-  exceeded[i] = 0
+  if current >= max then
+    if ttl < 0 then
+      ttl = window
+    end
+    return {0, 1, current, ttl}
+  end
+  local next_count = redis.call('INCR', KEYS[1])
+  if ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], window)
+    ttl = window
+  end
+  return {1, 0, next_count, ttl}
+end
+local allowed = 1
+local counts, ttls, windows, exceeded = {}, {}, {}, {}
+for i = 1, n do
+  local max = tonumber(ARGV[2 * i - 1])
+  local window = tonumber(ARGV[2 * i])
+  local raw = redis.call('GET', KEYS[i])
+  local current, ttl
+  if not raw then
+    current = 0
+    ttl = -2
+  else
+    current = tonumber(raw)
+    ttl = redis.call('TTL', KEYS[i])
+    if ttl == -1 then
+      redis.call('EXPIRE', KEYS[i], window)
+      ttl = window
+    end
+  end
   if current >= max then
     exceeded[i] = 1
     allowed = 0
+  else
+    exceeded[i] = 0
   end
   counts[i] = current
   ttls[i] = ttl
   windows[i] = window
 end
 local reply = {allowed}
-for i = 1, #KEYS do
+local idx = 2
+for i = 1, n do
+  local c = counts[i]
+  local t = ttls[i]
   if allowed == 1 then
-    counts[i] = redis.call('INCR', KEYS[i])
-    if ttls[i] < 0 then
-      redis.call('EXPIRE', KEYS[i], windows[i])
+    if t == -2 then
+      redis.call('SET', KEYS[i], 1, 'EX', windows[i])
+      c = 1
+      t = windows[i]
+    else
+      c = redis.call('INCR', KEYS[i])
+      if t < 0 then
+        redis.call('EXPIRE', KEYS[i], windows[i])
+        t = windows[i]
+      end
     end
+  elseif t < 0 then
+    t = windows[i]
   end
-  if ttls[i] < 0 then
-    ttls[i] = windows[i]
-  end
-  table.insert(reply, exceeded[i])
-  table.insert(reply, counts[i])
-  table.insert(reply, ttls[i])
+  reply[idx] = exceeded[i]
+  reply[idx + 1] = c
+  reply[idx + 2] = t
+  idx = idx + 3
 end
 return reply
 "#;
@@ -65,32 +114,101 @@ return reply
 ///
 /// KEYS[1] = counter key, ARGV[1] = window in seconds. Returns `{count, ttl}`.
 pub(crate) const PEEK_SCRIPT: &str = r#"
-local window = tonumber(ARGV[1])
-local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return {0, -2}
+end
+local current = tonumber(raw)
 local ttl = redis.call('TTL', KEYS[1])
 if ttl == -1 then
+  local window = tonumber(ARGV[1])
   redis.call('EXPIRE', KEYS[1], window)
   ttl = window
 end
 return {current, ttl}
 "#;
 
+/// Pre-encoded key prefix and identifier so multiple buckets sharing a [`BarnacleKey`]
+/// hash email addresses and API keys only once.
+enum KeyPart<'a> {
+    Hashed {
+        prefix: &'static str,
+        hex: [u8; 64],
+    },
+    Plain {
+        prefix: &'static str,
+        value: &'a str,
+    },
+}
+
+impl<'a> KeyPart<'a> {
+    fn from_key(key: &'a BarnacleKey) -> Self {
+        match key {
+            // Email addresses and API keys are hashed so they are never stored in clear text
+            BarnacleKey::Email(email) => Self::Hashed {
+                prefix: BARNACLE_EMAIL_KEY_PREFIX,
+                hex: sha256_hex_bytes(email),
+            },
+            BarnacleKey::ApiKey(api_key) => Self::Hashed {
+                prefix: BARNACLE_API_KEY_PREFIX,
+                hex: sha256_hex_bytes(api_key),
+            },
+            BarnacleKey::Ip(ip) => Self::Plain {
+                prefix: BARNACLE_IP_PREFIX,
+                value: ip,
+            },
+            BarnacleKey::Custom(custom_data) => Self::Plain {
+                prefix: BARNACLE_CUSTOM_PREFIX,
+                value: custom_data,
+            },
+        }
+    }
+
+    fn format_with(&self, method: &str, path: &str) -> String {
+        let (prefix, value) = match self {
+            Self::Hashed { prefix, hex } => (
+                *prefix,
+                std::str::from_utf8(hex).expect("hex digits are valid UTF-8"),
+            ),
+            Self::Plain { prefix, value } => (*prefix, *value),
+        };
+        let mut out = String::with_capacity(
+            prefix.len() + 1 + value.len() + 1 + method.len() + 1 + path.len(),
+        );
+        out.push_str(prefix);
+        out.push(':');
+        out.push_str(value);
+        out.push(':');
+        out.push_str(method);
+        out.push(':');
+        out.push_str(path);
+        out
+    }
+}
+
 /// The Redis key of the counter for `context`.
 pub(crate) fn counter_key(context: &BarnacleContext) -> String {
-    let base_key = match &context.key {
-        // Email addresses and API keys are hashed so they are never stored in clear text
-        BarnacleKey::Email(email) => {
-            format!("{BARNACLE_EMAIL_KEY_PREFIX}:{}", hash_api_key(email))
-        }
-        BarnacleKey::ApiKey(api_key) => {
-            format!("{BARNACLE_API_KEY_PREFIX}:{}", hash_api_key(api_key))
-        }
-        BarnacleKey::Ip(ip) => format!("{BARNACLE_IP_PREFIX}:{}", ip),
-        BarnacleKey::Custom(custom_data) => format!("{BARNACLE_CUSTOM_PREFIX}:{}", custom_data),
-    };
+    KeyPart::from_key(&context.key).format_with(&context.method, &context.path)
+}
 
-    // Include path and method in the Redis key
-    format!("{}:{}:{}", base_key, context.method, context.path)
+/// Counter keys for `contexts`, computing SHA-256 only once per run of identical keys.
+pub(crate) fn counter_keys<'a>(
+    contexts: impl IntoIterator<Item = &'a BarnacleContext>,
+    capacity: usize,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(capacity);
+    let mut cached: Option<(&'a BarnacleKey, KeyPart<'a>)> = None;
+    for context in contexts {
+        let part = match &cached {
+            Some((prev_key, part)) if *prev_key == &context.key => part,
+            _ => {
+                cached = Some((&context.key, KeyPart::from_key(&context.key)));
+                &cached.as_ref().unwrap().1
+            }
+        };
+        keys.push(part.format_with(&context.method, &context.path));
+    }
+    keys
 }
 
 /// Window length in seconds, at least 1 (`EXPIRE 0` would delete the counter).

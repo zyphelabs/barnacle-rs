@@ -118,17 +118,41 @@ impl BarnacleKey {
     }
 }
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Encodes the SHA-256 digest of `value` as 64 lowercase hex ASCII bytes on the stack.
+pub(crate) fn sha256_hex_bytes(value: &str) -> [u8; 64] {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let mut out = [0u8; 64];
+    for (i, &byte) in digest.iter().enumerate() {
+        out[i * 2] = HEX_DIGITS[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
+    }
+    out
+}
+
 /// SHA-256 hex digest of an API key.
 ///
 /// Used to build store keys, so that API keys are never persisted in clear text.
 pub fn hash_api_key(api_key: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(api_key.as_bytes()))
+    let hex = sha256_hex_bytes(api_key);
+    // `hex` contains only ASCII hex digits
+    String::from_utf8(hex.to_vec()).expect("hex digits are valid UTF-8")
 }
 
 /// Log-safe representation of an API key: a short prefix of its hash.
 pub fn redact_api_key(api_key: &str) -> String {
-    format!("sha256:{}", &hash_api_key(api_key)[..12])
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(api_key.as_bytes());
+    let mut buf = [0u8; 7 + 12];
+    buf[..7].copy_from_slice(b"sha256:");
+    for (i, &byte) in digest[..6].iter().enumerate() {
+        buf[7 + i * 2] = HEX_DIGITS[(byte >> 4) as usize];
+        buf[7 + i * 2 + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
+    }
+    // `buf` contains only ASCII bytes
+    String::from_utf8(buf.to_vec()).expect("ASCII prefix and hex digits are valid UTF-8")
 }
 
 /// Which part of the request identifies the rate limit bucket, besides the key.

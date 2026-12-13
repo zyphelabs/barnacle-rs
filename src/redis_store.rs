@@ -9,12 +9,14 @@ use async_trait::async_trait;
 use deadpool_redis::redis::Script;
 #[cfg(feature = "redis")]
 use deadpool_redis::{Connection, Pool};
+#[cfg(feature = "redis")]
+use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
 
 #[cfg(feature = "redis")]
 use crate::{
     counters::{
-        bucket_states, counter_key, increment_result, peek_result, window_seconds,
-        INCREMENT_ALL_SCRIPT, PEEK_SCRIPT,
+        bucket_states, counter_key, counter_keys, increment_result, peek_result, reset_after,
+        window_seconds, INCREMENT_ALL_SCRIPT, PEEK_SCRIPT,
     },
     error::BarnacleError,
     limits::{Bucket, BucketState},
@@ -22,27 +24,98 @@ use crate::{
     BarnacleStore,
 };
 
+/// Redis connection backend shared by [`RedisBarnacleStore`] and [`crate::RedisApiKeyStore`].
+#[cfg(feature = "redis")]
+#[derive(Clone)]
+pub(crate) enum RedisBackend {
+    Pool(Pool),
+    Manager(ConnectionManager),
+}
+
+/// Checked-out pool connection or cloned multiplexed [`ConnectionManager`] handle.
+#[cfg(feature = "redis")]
+pub(crate) enum RedisConn {
+    Pool(Connection),
+    Manager(ConnectionManager),
+}
+
+#[cfg(feature = "redis")]
+impl ConnectionLike for RedisConn {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        cmd: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        match self {
+            RedisConn::Pool(conn) => conn.req_packed_command(cmd),
+            RedisConn::Manager(mgr) => mgr.req_packed_command(cmd),
+        }
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        match self {
+            RedisConn::Pool(conn) => conn.req_packed_commands(cmd, offset, count),
+            RedisConn::Manager(mgr) => mgr.req_packed_commands(cmd, offset, count),
+        }
+    }
+
+    fn get_db(&self) -> i64 {
+        match self {
+            RedisConn::Pool(conn) => conn.get_db(),
+            RedisConn::Manager(mgr) => mgr.get_db(),
+        }
+    }
+}
+
+#[cfg(feature = "redis")]
+impl RedisBackend {
+    pub(crate) async fn get_connection(&self) -> Result<RedisConn, BarnacleError> {
+        match self {
+            RedisBackend::Pool(pool) => pool.get().await.map(RedisConn::Pool).map_err(|e| {
+                BarnacleError::connection_pool_error("Failed to get Redis connection", Box::new(e))
+            }),
+            RedisBackend::Manager(mgr) => Ok(RedisConn::Manager(mgr.clone())),
+        }
+    }
+}
+
+/// Default [`ConnectionManagerConfig`] with bounded connection (5s) and response (2s) timeouts.
+#[cfg(feature = "redis")]
+pub(crate) fn default_connection_manager_config() -> ConnectionManagerConfig {
+    ConnectionManagerConfig::new()
+        .set_connection_timeout(Duration::from_secs(5))
+        .set_response_timeout(Duration::from_secs(2))
+}
+
+/// Connects a multiplexed [`ConnectionManager`] to `url` with `config`.
+#[cfg(feature = "redis")]
+pub(crate) async fn connect_manager(
+    url: &str,
+    config: ConnectionManagerConfig,
+) -> Result<ConnectionManager, redis::RedisError> {
+    let client = redis::Client::open(url)?;
+    ConnectionManager::new_with_config(client, config).await
+}
+
 #[cfg(feature = "redis")]
 struct RedisBarnacleStoreInner {
-    pool: Pool,
+    backend: RedisBackend,
     increment_all_script: Script,
     peek_script: Script,
 }
 
 #[cfg(feature = "redis")]
 impl RedisBarnacleStoreInner {
-    fn new(pool: Pool) -> Self {
+    fn new(backend: RedisBackend) -> Self {
         Self {
-            pool,
+            backend,
             increment_all_script: Script::new(INCREMENT_ALL_SCRIPT),
             peek_script: Script::new(PEEK_SCRIPT),
         }
-    }
-
-    async fn get_connection(&self) -> Result<Connection, BarnacleError> {
-        self.pool.get().await.map_err(|e| {
-            BarnacleError::connection_pool_error("Failed to get Redis connection", Box::new(e))
-        })
     }
 }
 
@@ -54,6 +127,10 @@ impl RedisBarnacleStoreInner {
 /// handshake or a cross-AZ connect: use [`crate::StoreFailurePolicy::FailOpen`] or
 /// `with_store_timeout` to bound the wait a request is willing to accept, rather than
 /// timeouts so short that opening a connection normally fails.
+///
+/// For higher throughput and single-RTT operations (avoiding deadpool's per-checkout
+/// `UNWATCH`+`PING` recycle round trip and exclusive pool checkout), prefer
+/// [`RedisBarnacleStore::connect`] or [`RedisBarnacleStore::from_connection_manager`].
 #[cfg(feature = "redis")]
 #[derive(Clone, Debug)]
 pub struct RedisPoolOptions {
@@ -107,8 +184,15 @@ pub(crate) fn create_pool(
         })
 }
 
-/// Implementation of BarnacleStore using Redis with connection pooling.
-/// This struct encapsulates Arc internally, so consumers don't need to wrap it.
+/// Implementation of [`BarnacleStore`] using Redis.
+///
+/// Supports both [`deadpool_redis::Pool`] (via [`Self::new`] / [`Self::from_url`]) and a
+/// multiplexed [`redis::aio::ConnectionManager`] (via [`Self::from_connection_manager`] /
+/// [`Self::connect`]). Prefer the `ConnectionManager` constructors for higher throughput:
+/// they multiplex concurrent requests on a shared connection without deadpool's per-checkout
+/// `UNWATCH`+`PING` recycle round trip or pool-slot contention.
+///
+/// This struct encapsulates `Arc` internally, so consumers don't need to wrap it.
 #[cfg(feature = "redis")]
 #[derive(Clone)]
 pub struct RedisBarnacleStore {
@@ -120,8 +204,34 @@ impl RedisBarnacleStore {
     /// Create a new Redis store with connection pooling
     pub fn new(pool: Pool) -> Self {
         Self {
-            inner: Arc::new(RedisBarnacleStoreInner::new(pool)),
+            inner: Arc::new(RedisBarnacleStoreInner::new(RedisBackend::Pool(pool))),
         }
+    }
+
+    /// Create a new Redis store backed by a multiplexed [`ConnectionManager`].
+    ///
+    /// Unlike a deadpool pool, `ConnectionManager` shares a multiplexed connection across
+    /// concurrent tasks with no per-request recycle `PING` and no pool checkout contention.
+    pub fn from_connection_manager(manager: ConnectionManager) -> Self {
+        Self {
+            inner: Arc::new(RedisBarnacleStoreInner::new(RedisBackend::Manager(manager))),
+        }
+    }
+
+    /// Connect a multiplexed [`ConnectionManager`] to `url` with default timeouts
+    /// (5s connect timeout, 2s response timeout).
+    pub async fn connect(url: &str) -> Result<Self, redis::RedisError> {
+        Self::connect_with_config(url, default_connection_manager_config()).await
+    }
+
+    /// Connect a multiplexed [`ConnectionManager`] to `url` with custom [`ConnectionManagerConfig`].
+    pub async fn connect_with_config(
+        url: &str,
+        config: ConnectionManagerConfig,
+    ) -> Result<Self, redis::RedisError> {
+        Ok(Self::from_connection_manager(
+            connect_manager(url, config).await?,
+        ))
     }
 
     /// Create a new Redis store from a Redis URL, with the default [`RedisPoolOptions`]
@@ -157,16 +267,33 @@ impl BarnacleStore for RedisBarnacleStore {
         context: &BarnacleContext,
         config: &BarnacleConfig,
     ) -> Result<BarnacleResult, BarnacleError> {
-        let bucket = Bucket {
-            context: context.clone(),
-            max_requests: config.max_requests,
-            window: config.window,
+        let redis_key = counter_key(context);
+        let mut conn = self.inner.backend.get_connection().await?;
+        let (_allowed, exceeded, count, ttl): (i64, i64, i64, i64) = self
+            .inner
+            .increment_all_script
+            .key(&redis_key)
+            .arg(config.max_requests)
+            .arg(window_seconds(config.window))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| {
+                BarnacleError::store_error_with_source("Redis increment script failed", Box::new(e))
+            })?;
+        drop(conn);
+
+        let exceeded = exceeded == 1;
+        let state = BucketState {
+            exceeded,
+            remaining: if exceeded {
+                0
+            } else {
+                config
+                    .max_requests
+                    .saturating_sub(u32::try_from(count).unwrap_or(u32::MAX))
+            },
+            reset_after: reset_after(ttl, config.window),
         };
-        let state = self
-            .increment_all(std::slice::from_ref(&bucket))
-            .await?
-            .pop()
-            .ok_or_else(|| BarnacleError::store_error("Redis increment script returned nothing"))?;
         increment_result(state, context, config)
     }
 
@@ -174,24 +301,26 @@ impl BarnacleStore for RedisBarnacleStore {
         if buckets.is_empty() {
             return Ok(Vec::new());
         }
+        let keys = counter_keys(buckets.iter().map(|b| &b.context), buckets.len());
         let mut invocation = self.inner.increment_all_script.prepare_invoke();
-        for bucket in buckets {
+        for (key, bucket) in keys.iter().zip(buckets) {
             invocation
-                .key(counter_key(&bucket.context))
+                .key(key)
                 .arg(bucket.max_requests)
                 .arg(window_seconds(bucket.window));
         }
-        let mut conn = self.inner.get_connection().await?;
+        let mut conn = self.inner.backend.get_connection().await?;
         let reply: Vec<i64> = invocation.invoke_async(&mut conn).await.map_err(|e| {
             BarnacleError::store_error_with_source("Redis increment script failed", Box::new(e))
         })?;
+        drop(conn);
 
         bucket_states(buckets, &reply)
     }
 
     async fn reset(&self, context: &BarnacleContext) -> Result<(), BarnacleError> {
         let redis_key = counter_key(context);
-        let mut conn = self.inner.get_connection().await?;
+        let mut conn = self.inner.backend.get_connection().await?;
 
         let _: () = deadpool_redis::redis::cmd("DEL")
             .arg(&redis_key)
@@ -207,15 +336,37 @@ impl BarnacleStore for RedisBarnacleStore {
         Ok(())
     }
 
+    async fn reset_all(&self, contexts: &[BarnacleContext]) -> Result<(), BarnacleError> {
+        match contexts {
+            [] => Ok(()),
+            [single] => self.reset(single).await,
+            _ => {
+                let keys = counter_keys(contexts.iter(), contexts.len());
+                let mut conn = self.inner.backend.get_connection().await?;
+                let mut cmd = deadpool_redis::redis::cmd("DEL");
+                for key in &keys {
+                    cmd.arg(key);
+                }
+                let _: () = cmd.query_async(&mut conn).await.map_err(|e| {
+                    BarnacleError::store_error_with_source(
+                        "Failed to delete keys from Redis",
+                        Box::new(e),
+                    )
+                })?;
+                Ok(())
+            }
+        }
+    }
+
     async fn peek(
         &self,
         context: &BarnacleContext,
         config: &BarnacleConfig,
     ) -> Result<BarnacleResult, BarnacleError> {
         let redis_key = counter_key(context);
-        let mut conn = self.inner.get_connection().await?;
+        let mut conn = self.inner.backend.get_connection().await?;
 
-        let (count, ttl): (u32, i64) = self
+        let (count, ttl): (i64, i64) = self
             .inner
             .peek_script
             .key(&redis_key)
@@ -225,7 +376,8 @@ impl BarnacleStore for RedisBarnacleStore {
             .map_err(|e| {
                 BarnacleError::store_error_with_source("Redis peek script failed", Box::new(e))
             })?;
+        drop(conn);
 
-        peek_result(count, ttl, config)
+        peek_result(u32::try_from(count).unwrap_or(u32::MAX), ttl, config)
     }
 }

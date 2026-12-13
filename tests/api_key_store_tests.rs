@@ -198,3 +198,75 @@ async fn store_failures_are_errors_not_invalid_keys() {
         "expected a 5xx, got {error}"
     );
 }
+
+#[tokio::test]
+async fn invalidate_all_keys_preserves_rate_limit_counters() {
+    // Use a dedicated prefix so running in parallel never wipes keys from sibling tests
+    let prefix = format!("barnacle:api_keys_test_{}", Uuid::new_v4().simple());
+    let api_key = unique_key();
+    let config = BarnacleConfig::new(5, Duration::from_secs(60));
+    let key_store = store().with_key_prefix(prefix.clone());
+
+    let mut conn = connection().await;
+    let clear_key = format!("{prefix}:{api_key}");
+    let clear_cfg = format!("{prefix}:config:{api_key}");
+    let counter_key = format!("{prefix}:{}:GET:/api/data", hash_api_key(&api_key));
+    let _: () = deadpool_redis::redis::cmd("MSET")
+        .arg(&clear_key)
+        .arg("1")
+        .arg(&clear_cfg)
+        .arg(serde_json::to_string(&config).unwrap())
+        .arg(&counter_key)
+        .arg("3")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    key_store
+        .save_key(&api_key, Some(&config), Some(300))
+        .await
+        .unwrap();
+
+    let deleted = key_store.invalidate_all_keys().await.unwrap();
+    assert_eq!(
+        deleted, 4,
+        "expected only the 4 API key cache entries deleted"
+    );
+    assert!(!key_store.validate_key(&api_key).await.unwrap().valid);
+
+    let remaining_counter: Option<i64> = deadpool_redis::redis::cmd("GET")
+        .arg(&counter_key)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_counter,
+        Some(3),
+        "invalidate_all_keys must not delete rate-limit counters"
+    );
+    let _: () = deadpool_redis::redis::cmd("DEL")
+        .arg(&counter_key)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn connection_manager_api_key_store_round_trips() {
+    let api_key = unique_key();
+    let config = BarnacleConfig::new(11, Duration::from_secs(90));
+    let store = RedisApiKeyStore::connect(REDIS_URL).await.unwrap();
+
+    store
+        .save_key(&api_key, Some(&config), Some(300))
+        .await
+        .unwrap();
+    let res = store.validate_key(&api_key).await.unwrap();
+    assert!(res.valid);
+    assert_eq!(res.rate_limit_config.unwrap().max_requests, 11);
+    assert_eq!(
+        store.get_rate_limit_config(&api_key).await.unwrap().window,
+        Duration::from_secs(90)
+    );
+    assert_eq!(store.invalidate_key(&api_key).await.unwrap(), 2);
+    assert!(!store.validate_key(&api_key).await.unwrap().valid);
+}
